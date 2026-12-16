@@ -1481,6 +1481,7 @@ let VP_MAP = {};
 let VP_MAP2 = {};
 let VP_MAP2_OLD = {};
 let lastValidRtSnapshot = 0;
+let rawRtFeed = null;
 const RT_SNAPSHOT_MAX_AGE = 5 * 60 * 1000;
 
 function protobufNumber(value) {
@@ -1617,17 +1618,30 @@ app.get('/historic/trips/:route_short_name/:date', cache('1 minute'), async (req
 });
 
 
+app.get('/gtfs-rt', (req, res) => {
+    res.set('Cache-Control', 'no-cache');
+    if (!rawRtFeed || Date.now() > rawRtFeed.expiresAt) {
+        return res.status(503).send('GTFS-RT feed unavailable');
+    }
+    res.type('application/x-protobuf').send(rawRtFeed.bytes);
+});
+
 async function getRtData() {
     while (true) {
         try {
             const response = await fetch(CONFIG.GTFS_RT_TRIP_UPDATES, { signal: AbortSignal.timeout(10000) });
             if (!response.ok) throw new Error(`GTFS-RT download returned HTTP ${response.status}`);
-            const feed = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(await response.buffer());
+            const bytes = Buffer.from(await response.arrayBuffer());
+            const feed = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(bytes);
             if (!feed.header?.gtfsRealtimeVersion) throw new Error('GTFS-RT feed has no header version');
             const feedTimestamp = protobufNumber(feed.header.timestamp);
             if (feedTimestamp !== null && feedTimestamp > 0 && Math.abs(Date.now() - feedTimestamp * 1000) > RT_SNAPSHOT_MAX_AGE) {
                 throw new Error(`GTFS-RT feed is stale (${new Date(feedTimestamp * 1000).toISOString()})`);
             }
+            // Preserve the upstream feed before matching entities to the local schedule.
+            const receivedAt = Date.now();
+            const feedTime = feedTimestamp > 0 ? Math.min(feedTimestamp * 1000, receivedAt) : receivedAt;
+            rawRtFeed = { bytes, expiresAt: feedTime + RT_SNAPSHOT_MAX_AGE };
             const now = luxon.DateTime.now().setZone('Europe/Zagreb');
             const acceptableDates = new Set([now.toFormat('yyyyMMdd'), ...(now.hour < 4 ? [now.minus({ days: 1 }).toFormat('yyyyMMdd')] : [])]);
             const knownTripIds = new Set(TRIP_IDS);
